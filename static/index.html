@@ -159,7 +159,7 @@ async function chatsPage(){
  autoSyncChats();
  const [qr,a,hl]=await Promise.all([api('/quick-replies').catch(()=>[]),api('/chats'),me.role==='admin'?api('/admin/users').catch(()=>[]):Promise.resolve([])]);
  quickReplies=qr;let hrList=hl;
- $('view').innerHTML=`<div class="heading"><div><h1>WhatsApp Chats</h1><div class="muted">Live candidate conversations. Replies refresh automatically.</div></div><div class="row"><span class="small muted" id="autoImportNote" title="Old replies are imported automatically">⏱ Auto import every 3 hours</span><button class="btn secondary" onclick="refreshChats()">↻ Refresh</button></div></div><div class="card"><div class="grid" style="grid-template-columns:280px 1fr;align-items:start"><div><div class="field"><label>Search candidate / mobile</label><input id="chatSearch" placeholder="Search…" oninput="filterChatList()"></div><div class="row" id="chatFilters" style="gap:8px;margin:-4px 0 10px"><button class="btn secondary" id="cfAll" onclick="setChatFilter('all')">All</button><button class="btn secondary" id="cfUnread" onclick="setChatFilter('unread')">Unread <span id="unreadCount"></span></button>${me.role==='admin'?`<button class="btn secondary" id="cfHr" onclick="setChatFilter('hr')">HR Users <span id="hrCount"></span></button><button class="btn secondary" id="cfDt" onclick="setChatFilter('dt')">DoubleTick App <span id="dtCount"></span></button>`:''}</div>${me.role==='admin'?`<div class="field" id="chatHrWrap" style="margin:-4px 0 10px"><label>View chats of HR user</label><select id="chatHrSel" onchange="chatHrChange()"><option value="0">All HR users</option>${hrList.filter(x=>x.active!==0).map(x=>`<option value="${x.id}">${esc(x.username)}</option>`).join('')}</select></div>`:''}<div id="chatlist" style="max-height:70vh;overflow:auto">${chatListHtml(a)}</div></div><div id="chatdetail" class="muted">Select a candidate to open conversation.</div></div></div>`;
+ $('view').innerHTML=`<div class="heading"><div><h1>WhatsApp Chats</h1><div class="muted">Live candidate conversations. Replies refresh automatically.</div></div><div class="row"><span class="small muted" id="autoImportNote" title="Old replies are imported automatically">⏱ Auto import every 3 hours</span><button class="btn secondary" onclick="retryAllFailed()" title="Resend all failed / frequency-capped messages that are 24+ hours old">↻ Send again to all failed</button><button class="btn secondary" onclick="refreshChats()">↻ Refresh</button></div></div><div class="card"><div class="grid" style="grid-template-columns:280px 1fr;align-items:start"><div><div class="field"><label>Search candidate / mobile</label><input id="chatSearch" placeholder="Search…" oninput="filterChatList()"></div><div class="row" id="chatFilters" style="gap:8px;margin:-4px 0 10px"><button class="btn secondary" id="cfAll" onclick="setChatFilter('all')">All</button><button class="btn secondary" id="cfUnread" onclick="setChatFilter('unread')">Unread <span id="unreadCount"></span></button>${me.role==='admin'?`<button class="btn secondary" id="cfHr" onclick="setChatFilter('hr')">HR Users <span id="hrCount"></span></button><button class="btn secondary" id="cfDt" onclick="setChatFilter('dt')">DoubleTick App <span id="dtCount"></span></button>`:''}</div>${me.role==='admin'?`<div class="field" id="chatHrWrap" style="margin:-4px 0 10px"><label>View chats of HR user</label><select id="chatHrSel" onchange="chatHrChange()"><option value="0">All HR users</option>${hrList.filter(x=>x.active!==0).map(x=>`<option value="${x.id}">${esc(x.username)}</option>`).join('')}</select></div>`:''}<div id="chatlist" style="max-height:70vh;overflow:auto">${chatListHtml(a)}</div></div><div id="chatdetail" class="muted">Select a candidate to open conversation.</div></div></div>`;
  filterChatList();
  chatRefreshTimer=setInterval(()=>refreshChats().catch(e=>console.warn(e)),10000);
 }
@@ -256,6 +256,32 @@ function chatMediaHtml(x){
  if(isVid)return `<video controls data-media-load="${id}"${cached} style="margin-top:6px;max-width:300px;border-radius:8px"></video>`;
  return `<button class="btn secondary" data-media-id="${id}" data-name="${esc(name)}" onclick="downloadChatMedia(this)" style="margin-top:6px">⬇ Download ${esc(ty==='DOCUMENT'?'document':(ty||'file').toLowerCase())}</button>`;
 }
+async function retryAllFailed(){
+ if(!confirm('Resend the template to ALL candidates whose message failed or was frequency-capped (only those 24+ hours old, and not messaged successfully in the last 15 days)?'))return;
+ try{
+  let j=await api('/retry-all',{method:'POST'});
+  while(!j.finished){await new Promise(r=>setTimeout(r,2000));j=await api('/retry-all/status')}
+  alert('Done.\nSent again: '+j.sent+'\nFailed again: '+j.failed_again+'\nSkipped (already messaged / limit): '+j.skipped+'\nStill waiting for 24 hours: '+j.waiting+(j.error?'\nStopped: '+j.error:''));
+ }catch(e){alert(e.message)}
+ if(typeof refreshChats==='function')refreshChats();
+}
+function retryButtonHtml(x){
+ if(x.retried)return '<div class="small muted" style="margin-top:6px">↻ Retried</div>';
+ if(!x.retryable||!x.id)return '';
+ const w=Number(x.retry_in_seconds||0);
+ if(w>0){const hh=Math.floor(w/3600),mm=Math.floor((w%3600)/60);return `<div class="small muted" style="margin-top:6px">↻ Retry available in ${hh}h ${mm}m</div>`}
+ return `<button class="btn secondary" style="margin-top:7px;padding:4px 10px" onclick="retryMessage(${Number(x.id)},this)">↻ Send again</button>`;
+}
+async function retryMessage(id,btn){
+ if(!confirm('Send this WhatsApp template message again?'))return;
+ if(btn){btn.disabled=true;btn.textContent='Sending…'}
+ try{
+  const r=await api('/logs/'+id+'/retry',{method:'POST',body:JSON.stringify({language:'en'})});
+  alert(r.status==='FAILED'||r.status==='FREQUENCY_CAPPING'?'Retry was not accepted: '+(r.detail||r.status):'Message sent again ('+r.status+').');
+ }catch(e){alert(e.message)}
+ if(typeof refreshHistoryTable==='function'&&$('historybody'))refreshHistoryTable();
+ if(activeChatPhone&&typeof renderChat==='function'&&$('view')&&!$('historybody'))renderChat(activeChatPhone,activeChatName);
+}
 function chatMessageHtml(x){
  const incoming=x.direction==='IN', st=String(x.status||'').toUpperCase();
  const labels={ENQUEUED:'Queued · awaiting delivery update',PROCESSING:'Processing',SENT:'Sent',DELIVERED:'Delivered',READ:'Read',FAILED:'Delivery failed',FREQUENCY_CAPPING:'⚠ Message not delivered due to frequency capping'};
@@ -273,7 +299,8 @@ function chatMessageHtml(x){
  const fallbackReason=st==='FREQUENCY_CAPPING'&&!reason?'Meta blocked this marketing message because of WhatsApp frequency capping (error 131049).':'';
  const statusHtml=st?`<div class="small" style="margin-top:7px;color:${colors[st]||'#475569'};font-weight:700">${esc(labels[st]||st)}</div>`:'';
  const reasonHtml=(showReason||fallbackReason)?`<div class="small" style="margin-top:4px;color:#7c2d12;white-space:pre-wrap">${esc(reason||fallbackReason)}</div>`:'';
- return `<div style="display:flex;justify-content:${incoming?'flex-start':'flex-end'};margin:9px 0"><div style="max-width:78%;padding:10px 13px;border-radius:12px;background:${incoming?'#fff':'#dbeafe'};border:1px solid #e5e7eb"><div class="small muted">${incoming?'Candidate':'You'} · ${esc(x.created_at||'')}</div><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(content)}</div>${chatMediaHtml(x)}${statusHtml}${reasonHtml}</div></div>`;
+ const retryHtml=retryButtonHtml(x);
+ return `<div style="display:flex;justify-content:${incoming?'flex-start':'flex-end'};margin:9px 0"><div style="max-width:78%;padding:10px 13px;border-radius:12px;background:${incoming?'#fff':'#dbeafe'};border:1px solid #e5e7eb"><div class="small muted">${incoming?'Candidate':'You'} · ${esc(x.created_at||'')}</div><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(content)}</div>${chatMediaHtml(x)}${statusHtml}${reasonHtml}${retryHtml}</div></div>`;
 }
 
 function chatSig(s){let h=0;for(let i=0;i<s.length;i++){h=(h*31+s.charCodeAt(i))|0}return s.length+':'+h}
@@ -334,7 +361,7 @@ async function refreshHistoryTable(){
   if(status)params.set('status',status);if(user)params.set('user_id',user);if(q)params.set('q',q);if(from)params.set('from_date',from);if(to)params.set('to_date',to);
   const a=await api('/history?'+params.toString());historyRowsCache=a;
   $('historyCount').textContent=a.length+' records found (maximum 5,000)';
-  body.innerHTML=a.map(x=>{let st=String(x.status||'UNKNOWN').toUpperCase();let statusLabel=st==='FREQUENCY_CAPPING'?'Frequency Capping':st;let colors={READ:['#dcfce7','#166534'],DELIVERED:['#dcfce7','#166534'],SENT:['#dbeafe','#1d4ed8'],FREQUENCY_CAPPING:['#ffedd5','#9a3412'],FAILED:['#fee2e2','#991b1b'],UNKNOWN:['#e5e7eb','#374151'],ENQUEUED:['#fef3c7','#92400e'],PROCESSING:['#fef3c7','#92400e']};let color=colors[st]||colors.UNKNOWN;return `<tr>${me.role==='admin'?'<td>'+esc(x.username||'Unassigned')+'</td>':''}<td>${esc(x.candidate_name||'')}</td>${me.role==='admin'?'<td>'+esc(x.phone||'')+'</td>':''}<td>${esc(x.kind||'')}</td><td>${esc(x.template_name||'')}</td><td><span class="pill" style="background:${color[0]};color:${color[1]}">${esc(statusLabel)}</span></td><td>${esc(x.created_at||'')}</td><td title="${esc(x.detail||'')}">${esc((x.detail||'').slice(0,90))}</td></tr>`}).join('')||`<tr><td colspan="${me.role==='admin'?8:6}">No matching message history.</td></tr>`;
+  body.innerHTML=a.map(x=>{let st=String(x.status||'UNKNOWN').toUpperCase();let statusLabel=st==='FREQUENCY_CAPPING'?'Frequency Capping':st;let colors={READ:['#dcfce7','#166534'],DELIVERED:['#dcfce7','#166534'],SENT:['#dbeafe','#1d4ed8'],FREQUENCY_CAPPING:['#ffedd5','#9a3412'],FAILED:['#fee2e2','#991b1b'],UNKNOWN:['#e5e7eb','#374151'],ENQUEUED:['#fef3c7','#92400e'],PROCESSING:['#fef3c7','#92400e']};let color=colors[st]||colors.UNKNOWN;return `<tr>${me.role==='admin'?'<td>'+esc(x.username||'Unassigned')+'</td>':''}<td>${esc(x.candidate_name||'')}</td>${me.role==='admin'?'<td>'+esc(x.phone||'')+'</td>':''}<td>${esc(x.kind||'')}</td><td>${esc(x.template_name||'')}</td><td><span class="pill" style="background:${color[0]};color:${color[1]}">${esc(statusLabel)}</span></td><td>${esc(x.created_at||'')}</td><td title="${esc(x.detail||'')}">${esc((x.detail||'').slice(0,90))}${retryButtonHtml(x)}</td></tr>`}).join('')||`<tr><td colspan="${me.role==='admin'?8:6}">No matching message history.</td></tr>`;
  }catch(e){body.innerHTML=`<tr><td colspan="8">${esc(e.message)}</td></tr>`}
 }
 function exportHistoryCsv(){
