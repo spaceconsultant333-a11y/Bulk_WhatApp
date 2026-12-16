@@ -76,7 +76,7 @@ def db():
         c.execute("CREATE TABLE IF NOT EXISTS logs(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, candidate_name TEXT, phone TEXT, kind TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', status_updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         c.execute("CREATE TABLE IF NOT EXISTS doubletick_webhook_events(id BIGSERIAL PRIMARY KEY, event_type TEXT DEFAULT '', provider_message_id TEXT DEFAULT '', recipient_phone TEXT DEFAULT '', provider_status TEXT DEFAULT '', normalized_status TEXT DEFAULT '', detail TEXT DEFAULT '', payload_json TEXT DEFAULT '', matched_log_id BIGINT, processing_result TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         log_cols={r['name'] for r in c.execute("SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='logs'").fetchall()}
-        for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TIMESTAMP DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''"}.items():
+        for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TIMESTAMP DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''",'send_fields':"TEXT DEFAULT ''",'retried_at':"TEXT DEFAULT ''"}.items():
             if col not in log_cols: c.execute(f'ALTER TABLE logs ADD COLUMN {col} {ddl}')
         c.commit(); return c
     c=sqlite3.connect(os.getenv('DATABASE_PATH', str(BASE/'data'/'app.db'))); c.row_factory=sqlite3.Row
@@ -99,7 +99,7 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, candidate_name TEXT, phone TEXT, kind TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', status_updated_at TEXT DEFAULT CURRENT_TIMESTAMP, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     c.execute("CREATE TABLE IF NOT EXISTS doubletick_webhook_events(id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT DEFAULT '', provider_message_id TEXT DEFAULT '', recipient_phone TEXT DEFAULT '', provider_status TEXT DEFAULT '', normalized_status TEXT DEFAULT '', detail TEXT DEFAULT '', payload_json TEXT DEFAULT '', matched_log_id INTEGER, processing_result TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     existing_logs={r['name'] for r in c.execute('PRAGMA table_info(logs)').fetchall()}
-    for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TEXT DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''"}.items():
+    for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TEXT DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''",'send_fields':"TEXT DEFAULT ''",'retried_at':"TEXT DEFAULT ''"}.items():
         if col not in existing_logs: c.execute(f'ALTER TABLE logs ADD COLUMN {col} {ddl}')
     c.commit(); return c
 
@@ -748,9 +748,15 @@ def startup():
             # This allows the admin to securely change their password in the dashboard.
             if os.getenv('ADMIN_PASSWORD_RESET','').strip().lower() in ('1','true','yes') and password:
                 # One-time recovery: set ADMIN_PASSWORD_RESET=1 in Render, deploy, log in, then REMOVE the flag.
-                c.execute("UPDATE users SET password_hash=?, username=?, active=1 WHERE id=?",(phash(password),username,admin_row['id'])); c.commit()
-                print('Admin password reset from ADMIN_PASSWORD env. Remove ADMIN_PASSWORD_RESET now.')
+                try:
+                    c.execute("UPDATE users SET password_hash=?, username=?, active=1 WHERE id=?",(phash(password),username,admin_row['id'])); c.commit()
+                except Exception as e:
+                    try: c.rollback()
+                    except Exception: pass
+                    print('ADMIN RESET FAILED (username already used by an HR user? rename that HR user first):',e)
+                print('Admin password reset from ADMIN_PASSWORD env (username=%r, password length=%d). Remove ADMIN_PASSWORD_RESET now.'%(username,len(password)))
             else:
+                print('Admin startup: reset flag=%r, password env set=%s, existing admin username=%r'%(os.getenv('ADMIN_PASSWORD_RESET'),bool(password),admin_row['username']))
                 print('Existing admin credentials retained; use the dashboard to change the password.')
     finally:
         c.close()
@@ -761,8 +767,10 @@ def home(): return FileResponse(BASE/'static'/'index.html')
 def health(): return {'ok':True}
 @app.post('/api/login')
 def login(x:Login):
-    c=db(); u=c.execute('SELECT * FROM users WHERE username=?',(x.username.strip(),)).fetchone(); c.close()
-    if not u or not u['active'] or not verify(x.password,u['password_hash']): raise HTTPException(401,'Incorrect username or password')
+    c=db(); u=c.execute('SELECT * FROM users WHERE LOWER(username)=LOWER(?)',(x.username.strip(),)).fetchone(); c.close()
+    if not u or not u['active'] or not verify(x.password,u['password_hash']):
+        print('LOGIN FAILED: username=%r found=%s active=%s'%(x.username.strip(),bool(u),(u['active'] if u else None)))
+        raise HTTPException(401,'Incorrect username or password')
     return {'token':token(u['id'],u['role']),'user':{'id':u['id'],'username':u['username'],'role':u['role']}}
 @app.get('/api/me')
 def me(u=Depends(current_user)): return u
@@ -992,7 +1000,7 @@ def send_candidate_csv(x:CsvSendIn,u=Depends(current_user)):
                 if provider_status=='FAILED': status='FAILED'; detail=provider_error or json.dumps(response,ensure_ascii=False)[:1500]
                 else: detail=json.dumps(response,ensure_ascii=False)[:1500]
             except Exception as exc: detail=str(exc)[:1500]
-            c.execute("INSERT INTO logs(user_id,candidate_name,phone,kind,template_name,status,detail,provider_message_id,status_updated_at) VALUES(?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)",(u['id'],cand['name'],cand['phone'],'csv','CSV: '+x.template_name.strip(),status,detail,provider_id))
+            c.execute("INSERT INTO logs(user_id,candidate_name,phone,kind,template_name,status,detail,provider_message_id,status_updated_at,send_fields) VALUES(?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?)",(u['id'],cand['name'],cand['phone'],'csv','CSV: '+x.template_name.strip(),status,detail,provider_id,json.dumps({'name':cand['name'],'phone':cand['phone'],'specialization':cand['specialization'],'city':cand['city'],'state':cand['state']},ensure_ascii=False)))
             c.commit(); results.append({'name':cand['name'],'status':status,'detail':detail})
         return {'ok':True,'summary':{'total':len(results),'sent':sum(z['status'] in ('SENT','DELIVERED','READ','ENQUEUED') for z in results),'failed':sum(z['status']=='FAILED' for z in results),'skipped':sum(z['status']=='SKIPPED_RECENT' for z in results),'invalid':sum(z['status']=='SKIPPED_INVALID' for z in results)},'results':results}
     finally: c.close()
@@ -1898,6 +1906,7 @@ def send(x:SendIn,u=Depends(current_user)):
         # Commit each candidate immediately. A later timeout/restart must not roll back earlier results.
         try:
             c.execute('UPDATE logs SET body_text=? WHERE id=?',(_render_template_text(c,x.template_name.strip(),f)[:4000],log_id))
+            c.execute('UPDATE logs SET send_fields=? WHERE id=?',(json.dumps({k:str(f.get(k) or '') for k in ('name','phone','specialization','city','state')},ensure_ascii=False),log_id))
         except Exception: pass
         current=c.execute('SELECT status FROM logs WHERE id=?',(log_id,)).fetchone()
         current_status=str(current['status'] or '') if current else ''
@@ -2753,6 +2762,126 @@ def chat_media(msg_id:int,u=Depends(current_user)):
     return Response(content=r.content,media_type=r.headers.get('content-type') or 'application/octet-stream',
                     headers={'Cache-Control':'private, max-age=3600'})
 
+from datetime import datetime, timedelta, timezone
+RETRY_AFTER_HOURS=24
+def _parse_ts(v):
+    try:
+        if isinstance(v,datetime): d=v
+        else: d=datetime.strptime(str(v).replace('T',' ')[:19],'%Y-%m-%d %H:%M:%S')
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except Exception: return None
+def _retry_info(it):
+    """Mark failed / frequency-capped sends as retryable and say how many seconds remain until the 24-hour wait is over."""
+    st=str(it.get('status') or '').upper()
+    done=str(it.pop('retried_at','') or '')
+    if st in ('FAILED','FREQUENCY_CAPPING') and not done:
+        t=_parse_ts(it.get('created_at'))
+        wait=0 if not t else max(0,int(RETRY_AFTER_HOURS*3600-(datetime.now(timezone.utc)-t).total_seconds()))
+        it['retryable']=True; it['retry_in_seconds']=wait
+    else:
+        it['retryable']=False
+    if done: it['retried']=True
+
+class RetryIn(BaseModel):
+    language:str='en'
+
+@app.post('/api/logs/{log_id}/retry')
+def retry_failed_message(log_id:int,x:RetryIn=RetryIn(),u=Depends(current_user)):
+    """One-click resend of a FAILED / FREQUENCY_CAPPING WhatsApp template message, allowed 24 hours after the original attempt."""
+    c=db()
+    try:
+        row=c.execute('SELECT * FROM logs WHERE id=?',(log_id,)).fetchone()
+        if not row: raise HTTPException(404,'Message not found')
+        if u['role']!='admin' and row['user_id']!=u['id']: raise HTTPException(403,'This message belongs to another recruiter')
+        st=str(row['status'] or '').upper()
+        if st not in ('FAILED','FREQUENCY_CAPPING'): raise HTTPException(400,'Only failed or frequency-capped messages can be retried')
+        if str(row['retried_at'] or ''): raise HTTPException(409,'This message was already retried')
+        t=_parse_ts(row['created_at'])
+        if t:
+            left=int(RETRY_AFTER_HOURS*3600-(datetime.now(timezone.utc)-t).total_seconds())
+            if left>0: raise HTTPException(400,f'You can retry this message after {RETRY_AFTER_HOURS} hours (about {left//3600}h {(left%3600)//60}m left).')
+        tname=re.sub(r'^CSV:\s*','',str(row['template_name'] or ''),flags=re.I).strip()
+        if not tname: raise HTTPException(400,'Template name is missing for this message')
+        try: f=json.loads(row['send_fields'] or '{}')
+        except Exception: f={}
+        f.setdefault('name',row['candidate_name'] or ''); f['phone']=f.get('phone') or row['phone'] or ''
+        for k in ('specialization','city','state'): f.setdefault(k,'')
+        if not re.sub(r'\D','',str(f['phone'])): raise HTTPException(400,'Phone number is missing')
+        hit=_recently_messaged(c,[str(f['phone'])]).get(re.sub(r'\D','',str(f['phone']))[-10:])
+        if hit: raise HTTPException(409,f'Already messaged successfully on {hit[0]} (within {RESEND_BLOCK_DAYS} days), so no retry is needed.')
+        if u['role']!='admin':
+            limit=int(get_setting('max_messages_per_user_per_day','50'))
+            used=c.execute("SELECT COUNT(*) n FROM logs WHERE user_id=? AND date(created_at,'+5 hours','+30 minutes')=date('now','+5 hours','+30 minutes')",(u['id'],)).fetchone()['n']
+            if used>=limit: raise HTTPException(429,f'Daily WhatsApp limit reached ({limit} per day).')
+        from matcher import send_doubletick_candidate_message
+        payload={'Name':f['name'],'Mobile Number':f['phone'],'Specialization':f['specialization'],'State':f['state'],'City':f['city']}
+        status='FAILED'; detail=''; provider_id=''
+        try:
+            response=send_doubletick_candidate_message(payload,tname,(x.language or 'en').strip() or 'en')
+            provider_id=_find_provider_message_id(response); pst,perr=_find_provider_status(response)
+            if pst=='FAILED':
+                detail=perr or json.dumps(response,ensure_ascii=False)[:1500]
+                status='FREQUENCY_CAPPING' if _is_frequency_capping(response) else 'FAILED'
+            else:
+                status=pst if pst in ('SENT','DELIVERED','READ','ENQUEUED') else 'ENQUEUED'; detail=json.dumps(response,ensure_ascii=False)[:1500]
+        except Exception as exc:
+            detail=str(exc)[:1500]
+            if _is_frequency_capping(detail): status='FREQUENCY_CAPPING'
+        body=''
+        try: body=_render_template_text(c,tname,f)[:4000]
+        except Exception: pass
+        c.execute("INSERT INTO logs(user_id,candidate_name,phone,kind,template_name,status,detail,provider_message_id,status_updated_at,body_text,send_fields) VALUES(?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?,?)",
+                  (row['user_id'],row['candidate_name'],row['phone'],row['kind'],row['template_name'],status,detail,provider_id,body,json.dumps(f,ensure_ascii=False)))
+        c.execute("UPDATE logs SET retried_at=? WHERE id=?",(datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),log_id))
+        c.commit()
+        return {'ok':True,'status':status,'detail':detail if status in ('FAILED','FREQUENCY_CAPPING') else ''}
+    finally: c.close()
+
+
+_retry_all_jobs={}
+def _retry_all_worker(u):
+    job=_retry_all_jobs[u['id']]
+    try:
+        c=db()
+        if u['role']=='admin': rows=c.execute("SELECT id,phone,status,created_at,retried_at FROM logs WHERE UPPER(COALESCE(status,'')) IN ('FAILED','FREQUENCY_CAPPING') AND COALESCE(retried_at,'')='' ORDER BY id ASC").fetchall()
+        else: rows=c.execute("SELECT id,phone,status,created_at,retried_at FROM logs WHERE user_id=? AND UPPER(COALESCE(status,'')) IN ('FAILED','FREQUENCY_CAPPING') AND COALESCE(retried_at,'')='' ORDER BY id ASC",(u['id'],)).fetchall()
+        c.close()
+        now=datetime.now(timezone.utc); seen=set(); todo=[]
+        for r in rows:
+            t=_parse_ts(r['created_at']); d=re.sub(r'\D','',str(r['phone'] or ''))[-10:]
+            if not d or d in seen: continue
+            seen.add(d)
+            if t and (now-t).total_seconds()<RETRY_AFTER_HOURS*3600: job['waiting']+=1; continue
+            todo.append(r['id'])
+        job['total']=len(todo)
+        for lid in todo:
+            try:
+                res=retry_failed_message(lid,RetryIn(),u)
+                if res.get('status') in ('FAILED','FREQUENCY_CAPPING'): job['failed_again']+=1
+                else: job['sent']+=1
+            except HTTPException as e:
+                if e.status_code==429: job['error']=str(e.detail); break
+                job['skipped']+=1
+            except Exception: job['skipped']+=1
+            job['done']+=1
+    except Exception as e:
+        job['error']=str(e)[:300]
+    job['finished']=True
+
+@app.post('/api/retry-all')
+def retry_all_start(u=Depends(current_user)):
+    """One click: resend every failed / frequency-capped message that is at least 24 hours old (one per candidate)."""
+    old=_retry_all_jobs.get(u['id'])
+    if old and not old.get('finished'): return old
+    _retry_all_jobs[u['id']]=job={'total':0,'done':0,'sent':0,'failed_again':0,'skipped':0,'waiting':0,'error':'','finished':False}
+    threading.Thread(target=_retry_all_worker,args=(dict(u),),daemon=True).start()
+    return job
+
+@app.get('/api/retry-all/status')
+def retry_all_status(u=Depends(current_user)):
+    return _retry_all_jobs.get(u['id']) or {'finished':True,'total':0,'done':0,'sent':0,'failed_again':0,'skipped':0,'waiting':0,'error':''}
+
+
 @app.get('/api/chats/{phone}')
 def chat_detail(phone:str,u=Depends(current_user)):
     digits=re.sub(r'\D','',phone)
@@ -2760,15 +2889,16 @@ def chat_detail(phone:str,u=Depends(current_user)):
     c=db()
     if u['role']=='admin':
         incoming=c.execute('SELECT id,user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at FROM chat_messages WHERE phone=? ORDER BY id ASC LIMIT 1000',(digits,)).fetchall()
-        outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail,body_text FROM logs WHERE REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",('%'+digits[-10:],_chat_cutoff())).fetchall()
+        outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail,body_text,retried_at FROM logs WHERE REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",('%'+digits[-10:],_chat_cutoff())).fetchall()
     else:
         incoming=c.execute('SELECT id,user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at FROM chat_messages WHERE phone=? AND user_id=? ORDER BY id ASC LIMIT 1000',(digits,u['id'])).fetchall()
-        outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail,body_text FROM logs WHERE user_id=? AND REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",(u['id'],'%'+digits[-10:],_chat_cutoff())).fetchall()
+        outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail,body_text,retried_at FROM logs WHERE user_id=? AND REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",(u['id'],'%'+digits[-10:],_chat_cutoff())).fetchall()
     items=[dict(x) for x in incoming]+[dict(x) for x in outgoing]
     items.sort(key=lambda x:str(x.get('created_at') or ''))
     cache={}
     for it in items:
         if 'body_text' not in it: continue
+        _retry_info(it)
         body=str(it.pop('body_text') or '').strip()
         tname=re.sub(r'^CSV:\s*','',str(it.get('content') or '').strip(),flags=re.I)
         if not tname or it.get('message_type') not in ('approved','csv','custom','webhook_reconciled'): continue
@@ -2821,6 +2951,8 @@ def history(status: str = '', user_id: int = 0, from_date: str = '', to_date: st
         users=[dict(x) for x in c.execute("SELECT id,username FROM users WHERE role='hr' ORDER BY username").fetchall()]
     c.commit(); c.close()
     result=[dict(r) for r in rows]
+    for _r in result:
+        _r.pop('send_fields',None); _retry_info(_r)
     # Keep the existing array response contract; the frontend loads the user list separately from /admin/users.
     return result
 
