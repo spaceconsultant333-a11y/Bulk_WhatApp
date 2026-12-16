@@ -1,4 +1,4 @@
-import os, re, json, hmac, hashlib, secrets, sqlite3, time, requests, threading, copy, uuid
+import logging, os, re, json, hmac, hashlib, secrets, sqlite3, time, requests, threading, copy, uuid
 from pathlib import Path
 from typing import Optional
 import csv, io
@@ -728,6 +728,7 @@ def startup():
     threading.Thread(target=_status_sync_loop,daemon=True).start()
     threading.Thread(target=_auto_import_loop,daemon=True).start()
     threading.Thread(target=_email_inbox_loop,daemon=True).start()
+    if AUTO_RETRY: threading.Thread(target=_auto_retry_loop,daemon=True).start()
     cleanup_old_chats()
     # ADMIN_USERNAME / ADMIN_PASSWORD are the authoritative bootstrap credentials.
     # Existing HR users, templates, settings, logs and chats are never deleted.
@@ -2880,6 +2881,39 @@ def retry_all_start(u=Depends(current_user)):
 @app.get('/api/retry-all/status')
 def retry_all_status(u=Depends(current_user)):
     return _retry_all_jobs.get(u['id']) or {'finished':True,'total':0,'done':0,'sent':0,'failed_again':0,'skipped':0,'waiting':0,'error':''}
+
+
+AUTO_RETRY=os.getenv('AUTO_RETRY','1').strip().lower() not in ('0','false','no','off')
+AUTO_RETRY_MAX_AGE_DAYS=int(os.getenv('AUTO_RETRY_MAX_AGE_DAYS','7') or 7)
+def _auto_retry_once():
+    """Resend failed / frequency-capped messages once, 24 hours after the first attempt, as their original owner."""
+    c=db()
+    rows=c.execute("SELECT l.id,l.user_id,l.phone,l.created_at,u.username,u.role FROM logs l JOIN users u ON u.id=l.user_id WHERE UPPER(COALESCE(l.status,'')) IN ('FAILED','FREQUENCY_CAPPING') AND COALESCE(l.retried_at,'')='' AND COALESCE(u.active,1)=1 ORDER BY l.id ASC").fetchall()
+    c.close()
+    now=datetime.now(timezone.utc); seen=set(); blocked=set(); n=0
+    for r in rows:
+        t=_parse_ts(r['created_at']); d=re.sub(r'\D','',str(r['phone'] or ''))[-10:]
+        if not t or not d or d in seen: continue
+        age=(now-t).total_seconds()
+        if age<RETRY_AFTER_HOURS*3600 or age>AUTO_RETRY_MAX_AGE_DAYS*86400: continue
+        seen.add(d)
+        if r['user_id'] in blocked: continue
+        owner={'id':r['user_id'],'role':r['role'],'username':r['username']}
+        try:
+            retry_failed_message(r['id'],RetryIn(),owner); n+=1
+        except HTTPException as e:
+            if e.status_code==429: blocked.add(r['user_id'])
+        except Exception: logging.getLogger("uvicorn.error").exception("Auto retry failed")
+        time.sleep(1)
+    if n: print('Auto retry: resent',n,'message(s)')
+def _auto_retry_loop():
+    time.sleep(120)
+    while True:
+        try:
+            ist=datetime.now(timezone.utc)+timedelta(hours=5,minutes=30)
+            if 8<=ist.hour<21: _auto_retry_once()   # only in the daytime (IST)
+        except Exception: logging.getLogger("uvicorn.error").exception("Auto retry loop failed")
+        time.sleep(1800)
 
 
 @app.get('/api/chats/{phone}')
