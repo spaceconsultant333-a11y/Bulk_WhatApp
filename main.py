@@ -746,7 +746,12 @@ def startup():
         else:
             # Do not overwrite an existing admin password on every restart.
             # This allows the admin to securely change their password in the dashboard.
-            print('Existing admin credentials retained; use the dashboard to change the password.')
+            if os.getenv('ADMIN_PASSWORD_RESET','').strip().lower() in ('1','true','yes') and password:
+                # One-time recovery: set ADMIN_PASSWORD_RESET=1 in Render, deploy, log in, then REMOVE the flag.
+                c.execute("UPDATE users SET password_hash=?, username=?, active=1 WHERE id=?",(phash(password),username,admin_row['id'])); c.commit()
+                print('Admin password reset from ADMIN_PASSWORD env. Remove ADMIN_PASSWORD_RESET now.')
+            else:
+                print('Existing admin credentials retained; use the dashboard to change the password.')
     finally:
         c.close()
 
