@@ -55,9 +55,12 @@ class PgDB:
     def rollback(self): self.conn.rollback()
     def close(self): self.conn.close()
 
+_schema_ready=False
 def db():
+    global _schema_ready
     if DATABASE_URL:
         c=PgDB()
+        if _schema_ready: return c
         c.execute("CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS templates(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, template_name TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
@@ -76,13 +79,13 @@ def db():
         c.execute("CREATE TABLE IF NOT EXISTS logs(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, candidate_name TEXT, phone TEXT, kind TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', status_updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         c.execute("CREATE TABLE IF NOT EXISTS doubletick_webhook_events(id BIGSERIAL PRIMARY KEY, event_type TEXT DEFAULT '', provider_message_id TEXT DEFAULT '', recipient_phone TEXT DEFAULT '', provider_status TEXT DEFAULT '', normalized_status TEXT DEFAULT '', detail TEXT DEFAULT '', payload_json TEXT DEFAULT '', matched_log_id BIGINT, processing_result TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         log_cols={r['name'] for r in c.execute("SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='logs'").fetchall()}
-        for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TIMESTAMP DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''",'send_fields':"TEXT DEFAULT ''",'retried_at':"TEXT DEFAULT ''"}.items():
+        for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TIMESTAMP DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''",'send_fields':"TEXT DEFAULT ''",'retried_at':"TEXT DEFAULT ''",'retry_count':"INTEGER DEFAULT 0"}.items():
             if col not in log_cols:
                 try: c.execute(f'ALTER TABLE logs ADD COLUMN IF NOT EXISTS {col} {ddl}')
                 except Exception:
                     try: c.rollback()
                     except Exception: pass
-        c.commit(); return c
+        c.commit(); _schema_ready=True; return c
     c=sqlite3.connect(os.getenv('DATABASE_PATH', str(BASE/'data'/'app.db'))); c.row_factory=sqlite3.Row
     c.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -103,7 +106,7 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, candidate_name TEXT, phone TEXT, kind TEXT, template_name TEXT, status TEXT, detail TEXT, provider_message_id TEXT DEFAULT '', status_updated_at TEXT DEFAULT CURRENT_TIMESTAMP, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     c.execute("CREATE TABLE IF NOT EXISTS doubletick_webhook_events(id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT DEFAULT '', provider_message_id TEXT DEFAULT '', recipient_phone TEXT DEFAULT '', provider_status TEXT DEFAULT '', normalized_status TEXT DEFAULT '', detail TEXT DEFAULT '', payload_json TEXT DEFAULT '', matched_log_id INTEGER, processing_result TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     existing_logs={r['name'] for r in c.execute('PRAGMA table_info(logs)').fetchall()}
-    for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TEXT DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''",'send_fields':"TEXT DEFAULT ''",'retried_at':"TEXT DEFAULT ''"}.items():
+    for col,ddl in {'provider_message_id':"TEXT DEFAULT ''",'status_updated_at':"TEXT DEFAULT CURRENT_TIMESTAMP",'body_text':"TEXT DEFAULT ''",'send_fields':"TEXT DEFAULT ''",'retried_at':"TEXT DEFAULT ''",'retry_count':"INTEGER DEFAULT 0"}.items():
         if col not in existing_logs: c.execute(f'ALTER TABLE logs ADD COLUMN {col} {ddl}')
     c.commit(); return c
 
@@ -353,6 +356,11 @@ def cleanup_old_chats():
             # Remove WhatsApp delivery-error texts that older code saved as if the candidate had written them.
             c.execute("DELETE FROM chat_messages WHERE direction='IN' AND COALESCE(provider_message_id,'')='' AND (content LIKE ? OR content LIKE ? OR content LIKE ? OR content LIKE ?)",
                       ('This message was not delivered%','Message undeliverable%','Re-engagement message%','Message Undeliverable%'))
+            for _sql in ("DELETE FROM email_logs WHERE created_at < ?","DELETE FROM email_inbox WHERE received_at < ?","DELETE FROM email_images WHERE created_at < ?"):
+                try: c.execute(_sql,(cutoff if 'email_images' not in _sql else (datetime.now(timezone.utc)-timedelta(days=45)).strftime('%Y-%m-%d %H:%M:%S'),)); c.commit()
+                except Exception:
+                    try: c.rollback()
+                    except Exception: pass
             c.execute("DELETE FROM doubletick_webhook_events WHERE created_at < ?",((datetime.now(timezone.utc)-timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S'),))
             c.commit()
         finally:
@@ -736,7 +744,9 @@ def startup():
     cleanup_old_chats()
     # ADMIN_USERNAME / ADMIN_PASSWORD are the authoritative bootstrap credentials.
     # Existing HR users, templates, settings, logs and chats are never deleted.
-    c=db()
+    try: c=db()
+    except Exception as e:
+        print('STARTUP: database not reachable, app started anyway:',str(e)[:200]); return
     try:
         username=(os.getenv('ADMIN_USERNAME') or 'admin').strip()
         password=os.getenv('ADMIN_PASSWORD') or ''
@@ -2240,17 +2250,24 @@ async def email_image_upload(request:Request,file:UploadFile=File(...),u=Depends
     if base.startswith('http://') and 'localhost' not in base and '127.0.0.1' not in base: base='https://'+base[7:]
     return {'ok':True,'url':f'{base}/api/email-images/{token}'}
 
+_email_img_cache={}
 @app.get('/api/email-images/{token}')
 def email_image_get(token:str):
     # Public on purpose: the recipient's mail app loads the picture from this address.
     if not re.fullmatch(r'[A-Za-z0-9_-]{10,60}',token): raise HTTPException(404,'Not found')
+    hit=_email_img_cache.get(token)
+    if hit: return Response(content=hit[1],media_type=hit[0],headers={'Cache-Control':'public, max-age=31536000, immutable'})
     c=db()
     try:
-        _ensure_email_tables(c)
         r=c.execute("SELECT content_type,data FROM email_images WHERE token=?",(token,)).fetchone()
     finally: c.close()
     if not r: raise HTTPException(404,'Not found')
-    return Response(content=bytes(r['data']),media_type=r['content_type'],headers={'Cache-Control':'public, max-age=31536000, immutable'})
+    data=bytes(r['data'])
+    # Keep recently used pictures in memory: thousands of recipients opening one email must not read the database each time.
+    if len(data)<=3_000_000:
+        if len(_email_img_cache)>=40: _email_img_cache.pop(next(iter(_email_img_cache)),None)
+        _email_img_cache[token]=(r['content_type'],data)
+    return Response(content=data,media_type=r['content_type'],headers={'Cache-Control':'public, max-age=31536000, immutable'})
 
 _email_jobs={}
 
@@ -2835,8 +2852,8 @@ def retry_failed_message(log_id:int,x:RetryIn=RetryIn(),u=Depends(current_user))
         body=''
         try: body=_render_template_text(c,tname,f)[:4000]
         except Exception: pass
-        c.execute("INSERT INTO logs(user_id,candidate_name,phone,kind,template_name,status,detail,provider_message_id,status_updated_at,body_text,send_fields) VALUES(?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?,?)",
-                  (row['user_id'],row['candidate_name'],row['phone'],row['kind'],row['template_name'],status,detail,provider_id,body,json.dumps(f,ensure_ascii=False)))
+        c.execute("INSERT INTO logs(user_id,candidate_name,phone,kind,template_name,status,detail,provider_message_id,status_updated_at,body_text,send_fields,retry_count) VALUES(?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?,?,?)",
+                  (row['user_id'],row['candidate_name'],row['phone'],row['kind'],row['template_name'],status,detail,provider_id,body,json.dumps(f,ensure_ascii=False),int(row['retry_count'] or 0)+1))
         c.execute("UPDATE logs SET retried_at=? WHERE id=?",(datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),log_id))
         c.commit()
         return {'ok':True,'status':status,'detail':detail if status in ('FAILED','FREQUENCY_CAPPING') else ''}
@@ -2888,16 +2905,18 @@ def retry_all_status(u=Depends(current_user)):
 
 
 AUTO_RETRY=os.getenv('AUTO_RETRY','1').strip().lower() not in ('0','false','no','off')
+AUTO_RETRY_MAX=max(1,int(os.getenv('AUTO_RETRY_MAX','2') or 2))   # automatic resends per chat
 AUTO_RETRY_MAX_AGE_DAYS=int(os.getenv('AUTO_RETRY_MAX_AGE_DAYS','7') or 7)
 def _auto_retry_once():
     """Resend failed / frequency-capped messages once, 24 hours after the first attempt, as their original owner."""
     c=db()
-    rows=c.execute("SELECT l.id,l.user_id,l.phone,l.created_at,u.username,u.role FROM logs l JOIN users u ON u.id=l.user_id WHERE UPPER(COALESCE(l.status,'')) IN ('FAILED','FREQUENCY_CAPPING') AND COALESCE(l.retried_at,'')='' AND COALESCE(u.active,1)=1 ORDER BY l.id ASC").fetchall()
+    rows=c.execute("SELECT l.id,l.user_id,l.phone,l.created_at,l.retry_count,u.username,u.role FROM logs l JOIN users u ON u.id=l.user_id WHERE UPPER(COALESCE(l.status,'')) IN ('FAILED','FREQUENCY_CAPPING') AND COALESCE(l.retried_at,'')='' AND COALESCE(u.active,1)=1 ORDER BY l.id ASC").fetchall()
     c.close()
     now=datetime.now(timezone.utc); seen=set(); blocked=set(); n=0
     for r in rows:
         t=_parse_ts(r['created_at']); d=re.sub(r'\D','',str(r['phone'] or ''))[-10:]
         if not t or not d or d in seen: continue
+        if int(r['retry_count'] or 0)>=AUTO_RETRY_MAX: continue   # this chat already got its automatic resends
         age=(now-t).total_seconds()
         if age<RETRY_AFTER_HOURS*3600 or age>AUTO_RETRY_MAX_AGE_DAYS*86400: continue
         seen.add(d)
@@ -2946,6 +2965,7 @@ def chat_detail(phone:str,u=Depends(current_user)):
         if body: it['template_label']=tname; it['content']=body
     c.close(); return items
 
+_HIST_COLS="l.id,l.user_id,l.candidate_name,l.phone,l.kind,l.template_name,l.status,substr(l.detail,1,300) AS detail,l.provider_message_id,l.status_updated_at,l.created_at,l.retried_at"
 @app.get('/api/history')
 def history(status: str = '', user_id: int = 0, from_date: str = '', to_date: str = '',
             q: str = '', u=Depends(current_user)):
@@ -2958,11 +2978,11 @@ def history(status: str = '', user_id: int = 0, from_date: str = '', to_date: st
 
     where=[]; params=[]
     if u['role'] == 'admin':
-        base = "SELECT l.*,u.username FROM logs l LEFT JOIN users u ON u.id=l.user_id"
+        base = "SELECT "+_HIST_COLS+",u.username FROM logs l LEFT JOIN users u ON u.id=l.user_id"
         if user_id:
             where.append("l.user_id=?"); params.append(user_id)
     else:
-        base = "SELECT l.*,? AS username FROM logs l"
+        base = "SELECT "+_HIST_COLS+",? AS username FROM logs l"
         params.append(u['username'])
         where.append("l.user_id=?"); params.append(u['id'])
     visible_history_statuses = ('SENT', 'DELIVERED', 'READ', 'FREQUENCY_CAPPING')
